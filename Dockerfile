@@ -19,6 +19,28 @@ RUN git clone --depth 1 https://github.com/tree-sitter/tree-sitter-typescript /o
     && cd /opt/grammars/tree-sitter-typescript/tsx && tree-sitter build -o /opt/ts-parsers/tsx.so
 
 # =============================================================================
+# Stage 1b: Build MicroPython
+# =============================================================================
+FROM debian:bookworm-slim AS micropython-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    python3 \
+    git \
+    ca-certificates \
+    libffi-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch v1.24.1 https://github.com/micropython/micropython.git /opt/micropython \
+    && cd /opt/micropython \
+    && make -C mpy-cross -j$(nproc) \
+    && cd ports/unix \
+    && make -j$(nproc) submodules \
+    && make -j$(nproc) VARIANT=standard \
+    && strip build-standard/micropython
+
+# =============================================================================
 # Stage 2: Runtime
 # =============================================================================
 FROM debian:bookworm-slim
@@ -39,7 +61,7 @@ RUN mkdir -p /etc/tree-sitter && printf '{\n\
 
 ENV TREE_SITTER_DIR=/etc/tree-sitter
 
-# System tools
+# System tools + Lua scripting
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
     jq \
@@ -47,8 +69,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fd-find \
     bat \
     ca-certificates \
+    lua5.4 \
+    lua-cjson \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/bin/batcat /usr/local/bin/bat \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd
+
+# MicroPython (built from source)
+COPY --from=micropython-builder /opt/micropython/ports/unix/build-standard/micropython /usr/local/bin/
 
 WORKDIR /workspace
