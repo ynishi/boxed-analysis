@@ -1,0 +1,16 @@
+---
+source: tests/e2e.rs
+expression: names
+---
+[
+  "diff_summary",
+  "exec",
+  "get_complexity",
+  "git_log",
+  "list_symbols",
+  "search_excluding",
+  "session_list",
+  "session_start",
+  "session_stop",
+  "text_stats"
+]
