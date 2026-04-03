@@ -1,4 +1,3 @@
-use anyhow::{bail, Context, Result};
 use bollard::container::{
     Config, CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
 };
@@ -7,7 +6,61 @@ use bollard::models::HostConfig;
 use bollard::Docker;
 use std::path::Path;
 
+/// Errors from low-level Docker operations.
+#[derive(Debug, thiserror::Error)]
+pub enum DockerError {
+    #[error("failed to connect to Docker daemon: {0}")]
+    Connect(bollard::errors::Error),
+
+    #[error("failed to run docker build: {0}")]
+    BuildExec(std::io::Error),
+
+    #[error("docker build failed:\n{0}")]
+    BuildFailed(String),
+
+    #[error("failed to ensure image: {0}")]
+    BuildIo(std::io::Error),
+
+    #[error("failed to create container: {0}")]
+    ContainerCreate(bollard::errors::Error),
+
+    #[error("failed to start container: {0}")]
+    ContainerStart(bollard::errors::Error),
+
+    #[error("failed to remove container: {0}")]
+    ContainerRemove(bollard::errors::Error),
+
+    #[error("failed to create exec: {0}")]
+    ExecCreate(bollard::errors::Error),
+
+    #[error("failed to start exec: {0}")]
+    ExecStart(bollard::errors::Error),
+
+    #[error("failed to inspect exec: {0}")]
+    ExecInspect(bollard::errors::Error),
+
+    #[error("exec output stream error: {0}")]
+    ExecStream(bollard::errors::Error),
+
+    #[error("failed to list images: {0}")]
+    ImageList(bollard::errors::Error),
+
+    #[error("project root path is not valid UTF-8: {0}")]
+    InvalidPath(std::path::PathBuf),
+}
+
+pub type Result<T> = std::result::Result<T, DockerError>;
+
 const DOCKERFILE: &str = include_str!("../../Dockerfile");
+const DOCKERFILE_HASH: &str = env!("DOCKERFILE_HASH");
+
+/// Image name prefix for pruning old images.
+pub const IMAGE_PREFIX: &str = "boxed-analysis:";
+
+/// Default image name with hash-based tag.
+pub fn default_image() -> String {
+    format!("{IMAGE_PREFIX}{DOCKERFILE_HASH}")
+}
 
 /// Low-level Docker API wrapper.
 pub struct DockerClient {
@@ -23,8 +76,7 @@ pub struct ExecOutput {
 
 impl DockerClient {
     pub fn new() -> Result<Self> {
-        let client =
-            Docker::connect_with_local_defaults().context("failed to connect to Docker daemon")?;
+        let client = Docker::connect_with_local_defaults().map_err(DockerError::Connect)?;
         Ok(Self { client })
     }
 
@@ -42,21 +94,25 @@ impl DockerClient {
         tracing::info!(image, "image not found locally, building...");
 
         let build_dir = std::env::temp_dir().join("boxed-analysis-build");
-        tokio::fs::create_dir_all(&build_dir).await?;
-        tokio::fs::write(build_dir.join("Dockerfile"), DOCKERFILE).await?;
+        tokio::fs::create_dir_all(&build_dir)
+            .await
+            .map_err(DockerError::BuildIo)?;
+        tokio::fs::write(build_dir.join("Dockerfile"), DOCKERFILE)
+            .await
+            .map_err(DockerError::BuildIo)?;
 
         let output = tokio::process::Command::new("docker")
             .args(["build", "-t", image, "."])
             .current_dir(&build_dir)
             .output()
             .await
-            .context("failed to run docker build")?;
+            .map_err(DockerError::BuildExec)?;
 
         let _ = tokio::fs::remove_dir_all(&build_dir).await;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("docker build failed:\n{stderr}");
+            return Err(DockerError::BuildFailed(stderr.into_owned()));
         }
 
         tracing::info!(image, "image built successfully");
@@ -72,7 +128,7 @@ impl DockerClient {
     ) -> Result<String> {
         let root_str = project_root
             .to_str()
-            .context("project root path is not valid UTF-8")?;
+            .ok_or_else(|| DockerError::InvalidPath(project_root.to_path_buf()))?;
 
         let host_config = HostConfig {
             binds: Some(vec![format!("{root_str}:/workspace:ro")]),
@@ -108,12 +164,12 @@ impl DockerClient {
             .client
             .create_container(Some(options), config)
             .await
-            .context("failed to create container")?;
+            .map_err(DockerError::ContainerCreate)?;
 
         self.client
             .start_container(&response.id, None::<StartContainerOptions<String>>)
             .await
-            .context("failed to start container")?;
+            .map_err(DockerError::ContainerStart)?;
 
         Ok(response.id)
     }
@@ -137,13 +193,13 @@ impl DockerClient {
             .client
             .create_exec(container_id, exec_config)
             .await
-            .context("failed to create exec")?;
+            .map_err(DockerError::ExecCreate)?;
 
         let start_result = self
             .client
             .start_exec(&exec_instance.id, None)
             .await
-            .context("failed to start exec")?;
+            .map_err(DockerError::ExecStart)?;
 
         let mut stdout = String::new();
         let mut stderr = String::new();
@@ -154,7 +210,7 @@ impl DockerClient {
                 use futures_util::StreamExt as _;
 
                 while let Some(msg) = output.next().await {
-                    match msg? {
+                    match msg.map_err(DockerError::ExecStream)? {
                         LogOutput::StdOut { message } => {
                             stdout.push_str(&String::from_utf8_lossy(&message));
                         }
@@ -172,7 +228,7 @@ impl DockerClient {
             .client
             .inspect_exec(&exec_instance.id)
             .await
-            .context("failed to inspect exec")?;
+            .map_err(DockerError::ExecInspect)?;
 
         let exit_code = inspect.exit_code.unwrap_or(-1);
 
@@ -181,6 +237,51 @@ impl DockerClient {
             stderr,
             exit_code,
         })
+    }
+
+    /// Remove old boxed-analysis images, keeping only the current hash.
+    pub async fn prune_images(&self) -> Result<Vec<String>> {
+        use bollard::image::{ListImagesOptions, RemoveImageOptions};
+        use std::collections::HashMap;
+
+        let filters: HashMap<String, Vec<String>> =
+            [("reference".to_string(), vec![format!("{IMAGE_PREFIX}*")])]
+                .into_iter()
+                .collect();
+
+        let images = self
+            .client
+            .list_images(Some(ListImagesOptions {
+                filters,
+                ..Default::default()
+            }))
+            .await
+            .map_err(DockerError::ImageList)?;
+
+        let current = default_image();
+        let mut removed = Vec::new();
+
+        for image in images {
+            for tag in &image.repo_tags {
+                if tag.starts_with(IMAGE_PREFIX) && *tag != current {
+                    let options = RemoveImageOptions {
+                        force: false,
+                        noprune: false,
+                    };
+                    match self.client.remove_image(tag, Some(options), None).await {
+                        Ok(_) => {
+                            tracing::info!(tag, "removed old image");
+                            removed.push(tag.clone());
+                        }
+                        Err(e) => {
+                            tracing::warn!(tag, error = %e, "failed to remove old image");
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(removed)
     }
 
     /// Remove a container forcefully.
@@ -193,7 +294,7 @@ impl DockerClient {
         self.client
             .remove_container(container_id, Some(options))
             .await
-            .context("failed to remove container")?;
+            .map_err(DockerError::ContainerRemove)?;
 
         Ok(())
     }

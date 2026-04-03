@@ -1,4 +1,4 @@
-mod docker;
+pub mod docker;
 mod manager;
 
-pub use manager::{ContainerManager, SessionInfo};
+pub use manager::{ContainerManager, SessionError, SessionInfo};
