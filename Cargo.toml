@@ -2,7 +2,12 @@
 name = "boxed-analysis"
 version = "0.1.0"
 edition = "2021"
-description = "Container-sandboxed code analysis MCP server — boxed-analysis"
+description = "Container-sandboxed code analysis MCP server"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ynishi/boxed-analysis"
+authors = ["Yutaka Nishimura"]
+keywords = ["mcp", "docker", "code-analysis", "sandbox"]
+categories = ["development-tools"]
 
 [dependencies]
 # MCP
