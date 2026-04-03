@@ -13,7 +13,7 @@ use rmcp::{
 
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 
-use crate::container::ContainerManager;
+use crate::container::{ContainerManager, SessionError};
 use crate::tools::exec::ExecRequest;
 use crate::tools::session::{SessionStartRequest, SessionStopRequest};
 use crate::tools::typed::{
@@ -25,7 +25,7 @@ use crate::tools::typed::{
 // Public entry point
 // =============================================================================
 
-pub async fn run() -> anyhow::Result<()> {
+pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = AnalysisServer::new()?;
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
@@ -43,7 +43,7 @@ pub struct AnalysisServer {
 }
 
 impl AnalysisServer {
-    fn new() -> anyhow::Result<Self> {
+    fn new() -> Result<Self, SessionError> {
         let manager = ContainerManager::new()?;
         Ok(Self {
             manager,
@@ -52,7 +52,7 @@ impl AnalysisServer {
     }
 
     /// Constructor for integration tests.
-    pub fn new_for_test() -> anyhow::Result<Self> {
+    pub fn new_for_test() -> Result<Self, SessionError> {
         Self::new()
     }
 }
@@ -321,12 +321,16 @@ impl AnalysisServer {
         Parameters(req): Parameters<GetComplexityRequest>,
     ) -> Result<CallToolResult, McpError> {
         let top_n = req.top_n.unwrap_or(20);
-        let sort_by = req.sort_by.as_deref().unwrap_or("lines");
+        let sort_by = req.sort_by.as_deref().unwrap_or("cyclomatic");
 
-        // Use a combination of rg + awk to extract function signatures with line numbers,
-        // then wc for file stats
         let cmd = format!(
-            r#"echo "=== File stats ===" && wc -l $(find /workspace/{path} -name '*.rs' -type f 2>/dev/null) 2>/dev/null | sort -rn | head -{top_n} && echo "" && echo "=== Functions (sorted by {sort_by}) ===" && rg -n '^\s*(pub(\(.*?\))?\s+)?(async\s+)?(unsafe\s+)?fn\s+\w+' /workspace/{path} --sort path 2>/dev/null | head -{top_n}"#,
+            r#"cd /workspace && codedash analyze {path} -t 0 -o json 2>/dev/null | jq -r --argjson top_n {top_n} '
+  [.entries[] | select(.kind == "function" or .kind == "method")]
+  | sort_by(.{sort_by})
+  | reverse
+  | .[:$top_n][]
+  | "  \(.full_name)\n    file: \(.file):\(.start_line)-\(.end_line)\n    lines: \(.lines)  cyclomatic: \(.cyclomatic)  depth: \(.depth)  params: \(.params)\n"
+' 2>&1 || (echo "codedash failed, falling back to tokei:" && tokei /workspace/{path} --sort lines 2>/dev/null)"#,
             path = req.path,
             top_n = top_n,
             sort_by = sort_by
@@ -450,7 +454,7 @@ impl AnalysisServer {
         let ctx = req.context_lines.unwrap_or(0);
 
         // Build rg command with context
-        let mut cmd = format!("rg -n");
+        let mut cmd = "rg -n".to_string();
         if ctx > 0 {
             cmd.push_str(&format!(" -C {ctx}"));
         }
