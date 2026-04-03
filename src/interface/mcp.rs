@@ -324,8 +324,8 @@ impl AnalysisServer {
         let sort_by = req.sort_by.as_deref().unwrap_or("cyclomatic");
 
         let cmd = format!(
-            r#"cd /workspace && codedash analyze {path} -t 0 -o json 2>/dev/null | jq -r --argjson top_n {top_n} '
-  [.entries[] | select(.kind == "function" or .kind == "method")]
+            r#"cd /workspace && codedash analyze . -t 0 -o json 2>/dev/null | jq -r --argjson top_n {top_n} --arg path '{path}' '
+  [.entries[] | select(.kind == "function" or .kind == "method") | select(if $path == "." then true else (.file | startswith($path)) end)]
   | sort_by(.{sort_by})
   | reverse
   | .[:$top_n][]
